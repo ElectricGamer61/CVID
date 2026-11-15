@@ -83,11 +83,23 @@ def test_empty():
               "no speech was found" in str(e))
 
 
+def test_ai_picks_never_repeat_lines():
+    # A real talk: the AI's picks overlapped by 4 s (two shorts saying the same sentence).
+    picks = [{"start": 204.9, "end": 219.8, "score": 90}, {"start": 215.8, "end": 232.5, "score": 82},
+             {"start": 232.0, "end": 248.0, "score": 70}, {"start": 329.5, "end": 347.7, "score": 87}]
+    kept = brain._dedupe(picks)
+    check("two AI picks sharing lines: only the better one stays",
+          [(c["start"], c["end"]) for c in kept] == [(204.9, 219.8), (232.0, 248.0), (329.5, 347.7)])
+    check("clips may share a word at a snapped edge (under a second)",
+          len(brain._dedupe([{"start": 0, "end": 20, "score": 9}, {"start": 19.5, "end": 40, "score": 8}])) == 2)
+
+
 if __name__ == "__main__":
     test_hooky_section_outranks_filler()
     test_shape_and_titles()
     test_unpunctuated_transcript_still_yields_clips()
     test_short_video_is_one_clip()
     test_empty()
+    test_ai_picks_never_repeat_lines()
     print("\n" + ("ALL PASSED" if not failed else f"{len(failed)} FAILED: {failed}"))
     raise SystemExit(bool(failed))

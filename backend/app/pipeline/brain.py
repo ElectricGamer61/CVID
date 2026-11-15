@@ -63,17 +63,21 @@ def _snap_sentence(value: float, words: list[dict], use_end: bool, window: float
     return best
 
 
-def _overlap_frac(a: dict, b: dict) -> float:
-    inter = max(0.0, min(a["end"], b["end"]) - max(a["start"], b["start"]))
-    shorter = min(a["end"] - a["start"], b["end"] - b["start"])
-    return inter / shorter if shorter > 0 else 0.0
+# Two shorts may share a word or a breath where their edges were snapped to sentences, never
+# lines: an LLM's picks overlapped by 4 s on a real talk (half a clip was allowed then), so two
+# shorts repeated the same sentence. The built-in finder never overlaps at all.
+MAX_SHARED_SEC = 1.0
 
 
-def _dedupe(clips: list[dict], thresh: float = 0.5) -> list[dict]:
-    """Keep highest-scored; drop a clip if it overlaps a kept one by > thresh."""
+def _shared(a: dict, b: dict) -> float:
+    return max(0.0, min(a["end"], b["end"]) - max(a["start"], b["start"]))
+
+
+def _dedupe(clips: list[dict], shared: float = MAX_SHARED_SEC) -> list[dict]:
+    """Keep the highest-scored; drop a clip that shares more than `shared` seconds with one kept."""
     out: list[dict] = []
     for c in sorted(clips, key=lambda x: x["score"], reverse=True):
-        if all(_overlap_frac(c, k) <= thresh for k in out):
+        if all(_shared(c, k) <= shared for k in out):
             out.append(c)
     out.sort(key=lambda x: x["start"])
     return out
