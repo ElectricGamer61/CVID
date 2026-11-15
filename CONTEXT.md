@@ -349,6 +349,10 @@ Sections were folded away or removed rather than kept as their own stops: the ol
 is now the "no script yet" questions inside **Create** (there is no saved-ideas list in the UI any
 more), raw **footage** is dropped in the **Editor** where you edit it, and the whole
 **Schedule / Results / posting** half of the old product is gone from the UI (see below).
+**Links in:** `#/project/<id>` opens that project's moments (read once on load or on a hash
+change, then cleared so a reload doesn't pin it; `projectFromHash` in `App.tsx`). Cvideo Studio,
+a separate program, uses it: its **Make shorts** button uploads a finished long edit through
+`POST /api/projects/upload` (the same call as Upload) and its "Open in Cvideo" lands here.
 **Editor** always lands on its own **start screen** (route `editorStart`) — a drop target for
 footage plus the projects you can pick back up — and never opens a video on its own. The clip you
 had open last (`localStorage["cv.lastEdit"]`) is remembered only to float that project to the top

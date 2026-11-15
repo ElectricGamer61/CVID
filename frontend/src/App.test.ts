@@ -7,7 +7,7 @@ import sidebarSource from "./Sidebar.tsx?raw";
 
 import {
   beatHasCustomDetails, brainLabel, clearLastEdit, editorPickups, MAKE_STEPS, makeStepOf,
-  makeStepOfBeats, nextStepFor, NEXT_STEP_HINT, optionsSummary, readLastEdit, SECTION_LABELS, stageLabel,
+  makeStepOfBeats, nextStepFor, NEXT_STEP_HINT, optionsSummary, projectFromHash, readLastEdit, SECTION_LABELS, stageLabel,
   sidebarViewFor,
 } from "./App";
 import type { Project, Ticket } from "./api";
@@ -499,5 +499,13 @@ describe("the app is only an editor", () => {
       /field-lab">Transcription/]) {
       expect(appSource).toMatch(kept);
     }
+  });
+});
+
+describe("links into Cvideo", () => {
+  it("#/project/<id> opens that project's moments (how Cvideo Studio's Open in Cvideo lands)", () => {
+    expect(projectFromHash("#/project/42")).toEqual({ name: "project", pid: 42 });
+    expect(projectFromHash("#/project/abc")).toBeNull();
+    expect(projectFromHash("")).toBeNull();
   });
 });

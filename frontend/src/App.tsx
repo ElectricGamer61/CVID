@@ -90,11 +90,30 @@ export const sidebarViewFor = (route: Route): string => {
   return route.name === "project" ? "home" : route.name;
 };
 
+/** #/project/<id> in the address: that project's page. */
+export function projectFromHash(hash = typeof location === "undefined" ? "" : location.hash): Route | null {
+  const m = hash.match(/^#\/project\/(\d+)$/);
+  return m ? { name: "project", pid: Number(m[1]) } : null;
+}
+
 export default function App() {
   const [presets, setPresets] = useState<Presets | null>(null);
   // Land on Clipping — the long-form clipper and everything you've already cut. It's the
   // home page: what you open the app to look at, with "Create" one click away.
-  const [route, setRoute] = useState<Route>({ name: "home" });
+  // A link straight to a project's moments (#/project/<id>): how Cvideo Studio's "Open in
+  // Cvideo" lands on the project it just sent. Read once, then cleared, so it never pins a reload.
+  const [route, setRoute] = useState<Route>(() => projectFromHash() ?? { name: "home" });
+  useEffect(() => {
+    const take = () => {
+      const r = projectFromHash();
+      if (!r) return;
+      setRoute(r);
+      history.replaceState(null, "", location.pathname + location.search);
+    };
+    take();
+    window.addEventListener("hashchange", take);
+    return () => window.removeEventListener("hashchange", take);
+  }, []);
   const [projName, setProjName] = useState("");
   const [backendDown, setBackendDown] = useState(false);
   // First launch: a three-step welcome. Remembered once dismissed; Help in the sidebar reopens it.
