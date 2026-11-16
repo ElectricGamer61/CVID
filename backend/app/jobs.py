@@ -304,10 +304,17 @@ def _analyze(project_id: int, upload_path: str | None):
                     print(f"[proxy] attempt {attempt + 1} failed: {pe}")
                     time.sleep(3)
 
+        # 6. A screen recording with a face-cam: give each clip the split layout (the whole
+        # screen on top, the face below) now, so its card, the editor and the export all
+        # show it from the start. Framing is a nicety: it never fails the analysis.
+        if mode != "caption":
+            _set(project_id, stage="Framing the clips", progress=96)
+            _pick_layouts(project_id, pdir)
+
         ready_stage = "Ready to caption" if mode == "caption" else f"Found {len(moments)} clips"
         _set(project_id, status="ready", stage=ready_stage, progress=100)
 
-        # 6. Warm the full-video cache in the background so the FIRST export doesn't have to
+        # 7. Warm the full-video cache in the background so the FIRST export doesn't have to
         # wait on a full download (analysis only ever pulled audio + a 360p proxy). Runs on
         # its own thread so it never blocks the analyze worker or the API.
         if source_type == "url":
@@ -320,6 +327,37 @@ def _analyze(project_id: int, upload_path: str | None):
         # ingest); the class name in front of it is noise. Keep it for everything else,
         # where the type is the only clue about what broke.
         _set(project_id, status="error", stage=f"Failed: {current_stage}", error=_job_error_text(e))
+
+
+def _pick_layouts(project_id: int, pdir: Path) -> None:
+    """Sets the split layout on each 9:16 clip of a screen recording with a face-cam
+    (reframe.detect_split decides). Clips that already have a layout keep it."""
+    from sqlmodel import select
+
+    from .pipeline import reframe   # OpenCV: loaded only when there are clips to frame
+
+    video = next((f for f in (pdir / "source.mp4", pdir / "proxy.mp4") if f.exists()), None)
+    if video is None:
+        return
+    try:
+        with get_session() as s:
+            clips = [(c.id, c.start, c.end) for c in
+                     s.exec(select(Clip).where(Clip.project_id == project_id, Clip.aspect == "9:16"))
+                     if "layout" not in (json.loads(c.effects_json) if c.effects_json else {})]
+        for cid, start, end in clips:
+            layout = reframe.detect_split(video, start, end)
+            if not layout:
+                continue
+            with get_session() as s:
+                clip = s.get(Clip, cid)
+                effects = json.loads(clip.effects_json) if clip.effects_json else {}
+                if "layout" not in effects:
+                    clip.effects_json = json.dumps({**effects, "layout": layout})
+                    s.add(clip)
+                    s.commit()
+            (pdir / "clips" / f"clip_{cid}.jpg").unlink(missing_ok=True)   # its card shows the split
+    except Exception as e:  # noqa: BLE001 - framing never fails the analysis
+        print(f"[layout] skipped: {e}")
 
 
 def _cached_transcript(words_file: Path) -> dict | None:

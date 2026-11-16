@@ -1689,7 +1689,10 @@ def patch_clip(cid: int, body: ClipPatch):
             clip.cuts_json = json.dumps(cuts)
         if splits is not None:
             clip.splits_json = json.dumps(splits)
+        layout_changed = False
         if effects is not None:
+            before = json.loads(clip.effects_json) if clip.effects_json else {}
+            layout_changed = before.get("layout") != effects.get("layout")
             clip.effects_json = json.dumps(effects)
         # Moving the crop by hand replaces the automatic per-shot track with that position.
         if "crop_center" in data and clip.crop_track_json and \
@@ -1700,7 +1703,7 @@ def patch_clip(cid: int, body: ClipPatch):
         for k, v in data.items():
             setattr(clip, k, v)
         clip.status = "suggested"  # edits invalidate any previous render
-        if framing_changed:
+        if framing_changed or layout_changed:
             _drop_clip_thumb(clip.project_id, cid)
         s.add(clip)
         s.commit()
@@ -1814,10 +1817,20 @@ def _render_clip_job(cid: int):
         # Automatic framing: a per-shot track (see reframe.detect_track). Computed when the
         # clip has never been framed (center 0.5), and again when a trim moved the clip past
         # the range the stored track covers. A hand-placed crop has no track and is kept.
+        layout_found = None
         if abs(center - 0.5) < 1e-6 or (track and not reframe.track_covers(track, start, end)):
             _set_clip(cid, stage="Framing the speaker")
             track = reframe.detect_track(source, start, end)
             center = reframe.track_median(track)
+            # A screen recording with a face-cam gets the split layout on its own, unless a
+            # layout was already chosen (in the editor, or by the analysis).
+            if "layout" not in effects and aspect == "9:16":
+                layout_found = reframe.detect_split(source, start, end)
+                if layout_found:
+                    effects["layout"] = layout_found
+        layout = effects.get("layout") if aspect == "9:16" else None
+        split = reframe.split_cam(layout) is not None
+        seam = reframe.split_top_share(*reframe.probe_size(source)) if split else None
         out_w, out_h = settings.output_dims(aspect, resolution)
         vo_path = Path(voiceover) if voiceover else None
         segments = render.kept_segments(start, end, cuts)
@@ -1847,24 +1860,24 @@ def _render_clip_job(cid: int):
                                            look=grade, title=title)
             else:
                 # Whole reel trimmed off its voiced scenes → plain trimmed-range render.
-                caps.write_ass(words, start, end, preset, ass, overrides=style, title=title)
+                caps.write_ass(words, start, end, preset, ass, overrides=style, title=title, mid_y=seam)
                 render.render_clip(source, out, start, end, aspect, ass, center,
                                    out_w=out_w, out_h=out_h, voiceover=vo_path, zoom=zoom_kfs,
-                                   look=grade, track=track)
+                                   look=grade, track=track, layout=layout)
         elif cuts and len(segments) != 1:
             # Middle parts removed → concat kept segments + retime captions.
             # ASS keeps the 1080×1920 PlayRes baseline; libass scales it to the frame.
             local_words, total = render.remap_words_for_cuts(words, segments)
-            caps.write_ass(local_words, 0.0, total, preset, ass, overrides=style, title=title)
+            caps.write_ass(local_words, 0.0, total, preset, ass, overrides=style, title=title, mid_y=seam)
             render.render_clip_segments(source, out, segments, aspect, ass, center,
                                         out_w=out_w, out_h=out_h, voiceover=vo_path, zoom=zoom_kfs,
-                                        look=grade, track=track)
+                                        look=grade, track=track, layout=layout)
         else:
             # No cuts → unchanged single-range fast path.
-            caps.write_ass(words, start, end, preset, ass, overrides=style, title=title)
+            caps.write_ass(words, start, end, preset, ass, overrides=style, title=title, mid_y=seam)
             render.render_clip(source, out, start, end, aspect, ass, center,
                                out_w=out_w, out_h=out_h, voiceover=vo_path, zoom=zoom_kfs,
-                               look=grade, track=track)
+                               look=grade, track=track, layout=layout)
 
         # SFX: isolated post-pass (no-op without cues; a failure keeps the clean render).
         if sfx_cues:
@@ -1877,6 +1890,9 @@ def _render_clip_job(cid: int):
             clip.output_path = str(out)
             clip.crop_center = center
             clip.crop_track_json = json.dumps(track) if track else None
+            if layout_found:                # the layout the export picked on its own, kept
+                saved = json.loads(clip.effects_json) if clip.effects_json else {}
+                clip.effects_json = json.dumps({**saved, "layout": layout_found})
             s.add(clip)
             s.commit()
         _drop_clip_thumb(pid, cid)          # re-cut with the framing this export used
@@ -2143,11 +2159,13 @@ def preview_clip(cid: int):
         return FileResponse(clip.output_path, media_type="video/mp4")
 
 
-def _make_thumb(src: Path, out: Path, t: float, aspect: str, center: float) -> None:
+def _make_thumb(src: Path, out: Path, t: float, aspect: str, center: float,
+                layout: dict | None = None) -> None:
     import subprocess
-    from .pipeline.reframe import crop_filter, probe_size
+    from .pipeline.reframe import crop_filter, probe_size, split_cam, split_filter
     sw, sh = probe_size(src)
-    vf = crop_filter(sw, sh, aspect, center, 360, 640)
+    cam = split_cam(layout) if aspect == "9:16" else None
+    vf = split_filter(sw, sh, cam, 360, 640) if cam else crop_filter(sw, sh, aspect, center, 360, 640)
     subprocess.run(["ffmpeg", "-y", "-ss", f"{max(0, t):.2f}", "-i", str(src),
                     "-vf", vf, "-frames:v", "1", "-q:v", "4", str(out)],
                    capture_output=True)
@@ -2171,14 +2189,17 @@ def clip_thumb(cid: int):
         pid, start, end = clip.project_id, clip.start, clip.end
         aspect, center = clip.aspect, clip.crop_center
         track = json.loads(clip.crop_track_json) if clip.crop_track_json else None
+        layout = (json.loads(clip.effects_json) if clip.effects_json else {}).get("layout")
     thumb = settings.project_dir(pid) / "clips" / f"clip_{cid}.jpg"
     if not thumb.exists():
         src = _preview_source(pid)
         if not src:
             raise HTTPException(404, "no source for thumbnail yet")
         mid = (start + end) / 2
-        # Frame the thumbnail the way the export frames that moment (per-shot when tracked).
-        _make_thumb(src, thumb, mid, aspect, reframe.track_center_at(track, mid, center) if track else center)
+        # Frame the thumbnail the way the export frames that moment (per-shot when tracked,
+        # screen over face-cam with the split layout).
+        _make_thumb(src, thumb, mid, aspect, reframe.track_center_at(track, mid, center) if track else center,
+                    layout)
     if not thumb.exists():
         raise HTTPException(404, "thumbnail unavailable")
     return FileResponse(str(thumb), media_type="image/jpeg")
@@ -2246,6 +2267,24 @@ def clip_auto_center(cid: int):
         s.commit()
     _drop_clip_thumb(pid, cid)
     return {"center": center, "track": track}
+
+
+@app.post("/api/clips/{cid}/split-layout")
+def clip_split_layout(cid: int):
+    """Find the face for the split layout (the whole screen on top, the face below). Only
+    answers; the editor puts the layout in the clip's effects, so undo and autosave cover it."""
+    with get_session() as s:
+        clip = s.get(Clip, cid)
+        if not clip:
+            raise HTTPException(404, "clip not found")
+        pid, start, end = clip.project_id, clip.start, clip.end
+    src = _preview_source(pid)
+    if not src:
+        raise HTTPException(404, "no source yet")
+    layout = reframe.detect_split(src, start, end, force=True)
+    if not layout:
+        raise HTTPException(422, "No face found in this clip to put below the screen.")
+    return {"layout": layout}
 
 
 @app.get("/api/projects/{pid}/source")

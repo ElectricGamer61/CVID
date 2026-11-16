@@ -290,7 +290,10 @@ def _group_lines(words: list[dict], max_words: int) -> list[list[dict]]:
 def build_ass(words: list[dict], clip_start: float, clip_end: float,
               preset_name: str, overrides: dict | None = None,
               out_w: int = settings.OUT_W, out_h: int = settings.OUT_H,
-              title: dict | None = None) -> str:
+              title: dict | None = None, mid_y: float | None = None) -> str:
+    """`mid_y` (a share of the frame's height) moves a middle-placed caption's centre there:
+    the split layout puts it on the seam between the screen and the face, not over the face.
+    None leaves every byte as it was."""
     p = resolve_style(preset_name, overrides)
     # Optional big cinematic title (clip-local times). None/blank → not a single byte changes.
     t = look_mod.normalize_title(title)
@@ -323,6 +326,8 @@ def build_ass(words: list[dict], clip_start: float, clip_end: float,
         # Re-lay out only the lines that would not fit; every other line is byte-identical.
         k, split = fit_layout(line, p.size, p.outline, out_w)
         fit = f"{{\\fs{int(p.size * k)}}}" if k < 1.0 else ""
+        if mid_y is not None and p.position == "mid":
+            fit = f"{{\\pos({out_w // 2},{int(round(mid_y * out_h))})}}" + fit
         for i, w in enumerate(line):
             start = max(0.0, w["start"])
             end = max(start + 0.05, w["end"])
@@ -350,9 +355,9 @@ def build_ass(words: list[dict], clip_start: float, clip_end: float,
 def write_ass(words: list[dict], clip_start: float, clip_end: float,
               preset_name: str, out_path: Path, overrides: dict | None = None,
               out_w: int = settings.OUT_W, out_h: int = settings.OUT_H,
-              title: dict | None = None) -> Path:
+              title: dict | None = None, mid_y: float | None = None) -> Path:
     out_path.write_text(
-        build_ass(words, clip_start, clip_end, preset_name, overrides, out_w, out_h, title),
+        build_ass(words, clip_start, clip_end, preset_name, overrides, out_w, out_h, title, mid_y),
         encoding="utf-8",
     )
     return out_path

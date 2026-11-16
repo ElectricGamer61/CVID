@@ -1,6 +1,7 @@
 // Thin API client for the Cvideo backend.
 import { CaptionStyle, Word } from "./captionStyles";
 import type { LookOption, LookSetting, TitleCard } from "./looks";
+import type { FrameLayout } from "./reframeTrack";
 import { getApiToken, setApiToken } from "./apiToken";
 
 export interface Project {
@@ -108,6 +109,7 @@ export interface ClipEffects {
   sfx?: SfxCue[];
   look?: LookSetting;      // cinematic colour grade (absent / id "none" = untouched export)
   title?: TitleCard;       // big cinematic title (absent / empty text = untouched export)
+  layout?: FrameLayout;    // split = the whole screen on top, the face-cam below (absent / fill = the crop)
 }
 
 export interface Beat {
@@ -326,4 +328,6 @@ export const api = {
   frameUrl: (pid: number, t: number) => `/api/projects/${pid}/frame?t=${t.toFixed(2)}`,
   autoCenter: (cid: number): Promise<{ center: number; track?: import("./reframeTrack").CropTrack }> =>
     req(`/api/clips/${cid}/auto-center`, { method: "POST" }),
+  splitLayout: (cid: number): Promise<{ layout: FrameLayout }> =>
+    req(`/api/clips/${cid}/split-layout`, { method: "POST" }),
 };

@@ -86,7 +86,8 @@ That runs the same installer as the one-liner. If the Desktop icon goes missing,
 - **Backend** (`backend/`) - FastAPI + SQLite pipeline:
   ingest (yt-dlp / upload) -> transcribe (faster-whisper on the CPU, or ElevenLabs with a key)
   -> clip finder (OpenAI with a key, local Ollama if it is running, otherwise the built-in
-  transcript scorer) -> 9:16 reframe (OpenCV face tracking) -> captions (ffmpeg ASS) -> render.
+  transcript scorer) -> 9:16 reframe (OpenCV face tracking; a screen recording with a face-cam
+  gets the whole screen on top and the face below) -> captions (ffmpeg ASS) -> render.
 - **Frontend** (`frontend/`) - React + Vite: paste a link or upload, review the scored
   clips, trim / cut / clean up fillers and pauses / caption / reframe in the editor, export,
   download.

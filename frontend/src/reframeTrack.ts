@@ -55,3 +55,30 @@ export function aspectValue(aspect: string | undefined): number {
   const [a, b] = String(aspect || "9:16").split(":").map(Number);
   return a > 0 && b > 0 ? a / b : 9 / 16;
 }
+
+// ---- Split layout: the whole screen on top, the speaker's face-cam below ----
+// Mirrors reframe.split_top_share / split_cam (backend). `cam` is the source region shown in
+// the bottom picture, as fractions of the source frame, already at that picture's shape.
+export interface FrameLayout {
+  id: "fill" | "split";
+  cam?: [number, number, number, number];
+}
+
+const SPLIT_BASE_W = 1080, SPLIT_BASE_H = 1920;
+
+/** Share of the tall frame the screen takes: the whole source scaled to the frame's width,
+ *  in an even number of rows on the 1080x1920 baseline, never more than half. */
+export function splitTopShare(sourceAspect: number): number {
+  const a = sourceAspect > 0 ? sourceAspect : 16 / 9;
+  const top = 2 * Math.floor(SPLIT_BASE_W / a / 2 + 0.5);
+  return Math.min(0.5, top / SPLIT_BASE_H);
+}
+
+/** The layout's cam region when it is a usable split layout, else null (= the normal crop). */
+export function splitCam(layout: FrameLayout | null | undefined): [number, number, number, number] | null {
+  if (!layout || layout.id !== "split" || !Array.isArray(layout.cam) || layout.cam.length !== 4) return null;
+  const [x, y, w, h] = layout.cam.map(Number);
+  if (![x, y, w, h].every(Number.isFinite)) return null;
+  if (!(x >= 0 && x < 1 && y >= 0 && y < 1 && w > 0 && w <= 1 && h > 0 && h <= 1)) return null;
+  return [x, y, Math.min(w, 1 - x), Math.min(h, 1 - y)];
+}

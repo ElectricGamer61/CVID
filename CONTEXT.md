@@ -164,6 +164,34 @@ via `render_scene_reel` (voice-first) or `assemble_ticket`.
   which used to kill the render and dump a raw C++ assertion into the editor. `_haar_cascade()`
   checks `cascade.empty()` up front and `detect_center()` catches anything else, falling back to a
   mid-frame crop — the behavior the docstring always promised. Covered by `backend/test_reframe.py`.
+  **Split layout (screen + face):** for a screen recording with a small face-cam in a corner (a
+  talk over slides, a tutorial) no 9:16 crop works: it cuts every slide in half and loses the face.
+  The split layout stacks the WHOLE screen scaled to the frame's width on top (608 of 1920 rows for
+  16:9, `split_top_share`, never more than half) over the face-cam region enlarged into the rest.
+  Stored as `effects_json["layout"] = {"id": "split", "cam": [x,y,w,h]}` (the bottom picture's
+  source region, fractions of the frame, already at its 1080:1312 shape); `{"id": "fill"}` (which
+  keeps the last `cam`, so switching back is instant) is the normal crop, and no `layout` key
+  means never chosen. `detect_split()` finds it: 12 frame pairs 0.2 s apart, the largest face per
+  frame (YuNet, then Haar; median box), and the **moving box** around it (pixels that change in
+  30%+ of the pairs: a screen stands still between slides, a camera never does; one cell inset so
+  the face-cam's own frame never shows). Without `force` it answers only for a face-cam: face
+  under 15% of the width, moving box under 25% of the frame and within 8% of a side AND of the
+  top or bottom. The bottom region is head and shoulders around the face (at most 3 face heights,
+  face centre 42% down) kept inside the moving box. **Who picks it:** the analysis
+  (`jobs._pick_layouts`, after the clips are saved, so cards, editor and export all show it from
+  the start), the first export of a clip that has no `layout` yet, or the editor's Reframe toggle
+  (`POST /api/clips/{cid}/split-layout` = `force`). `split_filter()` is the ffmpeg graph
+  (`split` → scale the screen / crop+scale the face-cam → `vstack`): one input, one output, so it
+  sits in place of the crop in both the `-vf` and the filter_complex path, followed by the usual
+  linear chain. With it the per-shot track and the punch-in zoom are dropped (the zoom would
+  magnify the seam), and a **middle** caption is centred on the seam (`build_ass(mid_y=)` adds
+  `\pos`; bottom/top captions and every clip without the layout are byte-identical). The editor
+  preview draws the same rows: the `<video>` fills the top strip (`object-fit: fill`, the strip
+  has the source's shape; `cover` left a 1px black column from rounding) and `SplitFace` paints
+  the `cam` region of the same video onto a canvas below every frame, so the two never drift;
+  `CaptionOverlay midAt` moves a middle caption to the seam. Covered by
+  `backend/test_split_layout.py` (synthetic slide + noise face-cam, real ffmpeg) and
+  `reframeTrack.test.ts`.
 - **captions.py** — word-synced ASS. `PRESETS` cinematic/capcut/hormozi/beasty/clean (mirrored in
   `captionStyles.ts`). **No line ever leaves the frame:** the Base style never wraps (WrapStyle 2),
   so `fit_layout()` measures each line with Arial Bold advance widths (including the 1.12 active /
@@ -298,7 +326,8 @@ uploads AND by `build-edit` reels).
   `DELETE /{pid}` · `/{pid}/source` · `/{pid}/thumb` · `/{pid}/frame?t=`.
 - **Clips:** `PATCH /api/clips/{cid}` (start/end/title/caption_preset/aspect/crop_center/style/words/
   **cuts**) · `POST /{cid}/render` · `GET /{cid}/download|/preview|/thumb` · `DELETE /{cid}` ·
-  `POST /{cid}/auto-center`.
+  `POST /{cid}/auto-center` · `POST /{cid}/split-layout` (finds the face for the split layout; answers
+  only, the editor saves it into `effects_json.layout`).
   - **Clip voiceover (whole-clip):** `POST /{cid}/voiceover` (48 kHz via `extract_voiceover`) ·
     `GET /{cid}/voiceover-file` · `DELETE /{cid}/voiceover` · **`POST /{cid}/tts-voiceover`** (ElevenLabs AI voice).
   - **Per-scene voiceover (reels):** `POST/GET/DELETE /api/clips/{cid}/scene-voiceover/{idx}` +
@@ -608,6 +637,10 @@ section label even though `SECTION_LABELS` names it for the sidebar.
   `cuts_json`.
 - **Reel render is fixed 1080×1920** (no 1440p/4k tier; long-form clips already support tiers).
 - Reframe is a static smoothed center (no per-frame panning). 4K is upscale-bound by source.
+- Split layout: the face-cam is enlarged about 4x from a small corner box, so it is as sharp as
+  the webcam allows; the face-cam stays visible in its corner of the screen above as well (what
+  was under it on the slide is not in the recording). One layout per clip; the face region can't
+  be dragged by hand yet.
 - Advanced editor tools deferred: Text overlays, B-roll, Music, Transitions, AI Hook.
 - **Cinematic Look + big title shipped (2026-08-16)** — see §3 `look.py` and §6. Deliberately
   NOT text-behind-the-person: matting was judged too unreliable for a first pass, so "beside the

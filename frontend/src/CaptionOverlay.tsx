@@ -8,11 +8,15 @@ export function CaptionOverlay({
   time,
   style,
   containerHeight,
+  midAt,
 }: {
   words: Word[];
   time: number;
   style: CaptionStyle;
   containerHeight: number;
+  /** Where a middle-placed caption's centre sits (share of the height); the split layout
+   *  puts it on the seam between screen and face (captions.build_ass mid_y). */
+  midAt?: number;
 }) {
   const cap = captionAt(words, time, style.max_words);
   if (!cap) return null;
@@ -27,7 +31,7 @@ export function CaptionOverlay({
     style.position === "top"
       ? { top: "8%" }
       : style.position === "mid"
-      ? { top: "50%", transform: "translateY(-50%)" }
+      ? { top: `${(midAt ?? 0.5) * 100}%`, transform: "translateY(-50%)" }
       : { bottom: "12%" };
 
   const shadow = `${outline}px ${outline}px 0 ${style.outline_color},` +

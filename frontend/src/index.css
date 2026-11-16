@@ -444,6 +444,7 @@ input[type=range] { width: 100%; accent-color: var(--primary); }
 .ed2-stage { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 18px; background: var(--surface-3); min-height: 0; overflow: auto; }
 .ed2-stage .phone { width: auto; max-width: none; height: min(64vh, 560px); aspect-ratio: 9 / 16; }
 .ed2-stage .phone.reframing { cursor: ew-resize; outline: 2px dashed var(--primary); outline-offset: 3px; }
+.split-face { position: absolute; left: 0; width: 100%; display: block; pointer-events: none; }
 .reframe-guide { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--primary); box-shadow: 0 0 0 1px rgba(255,255,255,.6); pointer-events: none; }
 .ar-badge { font-size: 11.5px; font-weight: 700; color: var(--muted); border: 1px solid var(--border-2); border-radius: 999px; padding: 2px 9px; }
 .primary.round { border-radius: 99px; width: 44px; height: 44px; justify-content: center; padding: 0; }

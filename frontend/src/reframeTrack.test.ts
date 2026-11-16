@@ -1,6 +1,6 @@
 // Per-shot framing in the editor preview must match the export (reframe.track_center_at).
 import { describe, expect, it } from "vitest";
-import { aspectValue, centerAt, objectPositionFor, parseTrack, previewCenter } from "./reframeTrack";
+import { aspectValue, centerAt, objectPositionFor, parseTrack, previewCenter, splitCam, splitTopShare } from "./reframeTrack";
 
 const track = { start: 10, end: 40, shots: [{ start: 10, center: 0.65 }, { start: 15, center: 0.5 }, { start: 26, center: 0.86 }] };
 
@@ -54,5 +54,20 @@ describe("objectPositionFor (preview shows the export's crop window)", () => {
   it("parses aspect strings", () => {
     expect(aspectValue("1:1")).toBe(1);
     expect(aspectValue(undefined)).toBeCloseTo(0.5625);
+  });
+});
+
+describe("split layout", () => {
+  it("gives the screen the same rows as the export (reframe.split_top_share)", () => {
+    expect(splitTopShare(1920 / 1080)).toBeCloseTo(608 / 1920, 10);
+    expect(splitTopShare(4 / 3)).toBeCloseTo(810 / 1920, 10);
+    expect(splitTopShare(1)).toBe(0.5);            // never more than half
+  });
+  it("accepts a stored split layout and treats anything else as the normal crop", () => {
+    expect(splitCam({ id: "split", cam: [0.8354, 0.0167, 0.1363, 0.2944] })).toEqual([0.8354, 0.0167, 0.1363, 0.2944]);
+    expect(splitCam({ id: "split", cam: [0.9, 0.9, 0.3, 0.3] })).toEqual([0.9, 0.9, 0.09999999999999998, 0.09999999999999998]);
+    expect(splitCam({ id: "fill" })).toBeNull();
+    expect(splitCam({ id: "split" })).toBeNull();
+    expect(splitCam(null)).toBeNull();
   });
 });

@@ -3,7 +3,7 @@ import { api, isNotFound, Beat, Clip, ClipEffects, ExportItem, Folder, Presets, 
 import { CaptionOverlay } from "./CaptionOverlay";
 import { CaptionStyle, DEFAULT_PRESET, FALLBACK_PRESETS, groupLines, isBigSubtitleStyle, presetHint, presetLabel, Word, wordsInRange } from "./captionStyles";
 import { fillerRanges, mergeRanges, newRanges, pauseRanges, totalSeconds } from "./cleanup";
-import { aspectValue, objectPositionFor, parseTrack, previewCenter } from "./reframeTrack";
+import { aspectValue, FrameLayout, objectPositionFor, parseTrack, previewCenter, splitCam, splitTopShare } from "./reframeTrack";
 import { DEFAULT_STRENGTH, emptyTitle, FALLBACK_LOOKS, LookSetting, lookLayers, STRENGTHS, TitleCard, TITLE_PLACES, TITLE_STYLES } from "./looks";
 import { TitleOverlay } from "./TitleOverlay";
 import { markOnboarded, Onboarding, shouldShowOnboarding } from "./Onboarding";
@@ -1704,6 +1704,7 @@ function ClipEditor({ pid, clip, words, duration, presets, onChange, onBack }: {
     splits: jsonOr(clip.splits_json, [] as number[]),
     look: initEffects.look ?? { id: "none", strength: DEFAULT_STRENGTH },
     bigTitle: initEffects.title ?? emptyTitle(),
+    layout: initEffects.layout,
   };
   const { doc, set, reset, undo, redo, canUndo, canRedo } = useHistory<EditDoc>(initDoc);
   const confirm = useConfirm();
@@ -1738,6 +1739,7 @@ function ClipEditor({ pid, clip, words, duration, presets, onChange, onBack }: {
   });
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [autoBusy, setAutoBusy] = useState(false);
+  const [splitBusy, setSplitBusy] = useState(false);
   // Automatic per-shot framing (crop moves only at camera cuts) and the position it was
   // stored with; dragging the crop away from that position switches to the hand-placed one.
   const [track, setTrack] = useState(() => parseTrack(clip.crop_track_json));
@@ -1843,7 +1845,7 @@ function ClipEditor({ pid, clip, words, duration, presets, onChange, onBack }: {
     setSaveState("saving");
     const id = setTimeout(async () => {
       try {
-        await api.patchClip(clip.id, { start: doc.start, end: doc.end, caption_preset: doc.preset, resolution: doc.resolution, crop_center: doc.center, style: doc.style, words: doc.words, title: doc.title, cuts: doc.cuts, splits: doc.splits, effects: { ...effects, look: doc.look, title: doc.bigTitle } });
+        await api.patchClip(clip.id, { start: doc.start, end: doc.end, caption_preset: doc.preset, resolution: doc.resolution, crop_center: doc.center, style: doc.style, words: doc.words, title: doc.title, cuts: doc.cuts, splits: doc.splits, effects: { ...effects, look: doc.look, title: doc.bigTitle, ...(doc.layout ? { layout: doc.layout } : {}) } });
         setSaveState("saved"); onChange();
       } catch {
         // Backend down / request failed — surface it instead of silently pretending we saved.
@@ -2035,7 +2037,7 @@ function ClipEditor({ pid, clip, words, duration, presets, onChange, onBack }: {
     setAutoBusy(true);
     try {
       const r = await api.autoCenter(clip.id);
-      setTrack(r.track ?? null); setTrackBase(r.center); set({ center: r.center });
+      setTrack(r.track ?? null); setTrackBase(r.center); set({ center: r.center, layout: fillLayout(doc.layout) });
       const n = r.track?.shots.length ?? 1;
       toast(n > 1 ? `Framed the speaker in ${n} shots` : "Centered on the speaker", "ok");
     } catch { toast("Auto-center failed", "err"); } finally { setAutoBusy(false); }
@@ -2044,9 +2046,26 @@ function ClipEditor({ pid, clip, words, duration, presets, onChange, onBack }: {
   // crop. Converted to the object-position that shows exactly the window the export crops.
   const shownCenter = previewCenter(track, trackBase, doc.center, time);
   const shownPosition = objectPositionFor(shownCenter, sourceAspect, aspectValue(clip.aspect));
+  // Split layout (9:16 only): the whole screen on top, the face-cam region enlarged below,
+  // exactly the rows and the region the export stacks (reframe.split_filter).
+  const cam = clip.aspect === "9:16" ? splitCam(doc.layout) : null;
+  const topShare = splitTopShare(sourceAspect);
+  const chooseLayout = async (id: "fill" | "split") => {
+    if (id === "fill") { if (cam) set({ layout: fillLayout(doc.layout) }); return; }
+    if (cam) return;
+    // Back to a split found earlier: the region is kept on the layout, so no new search.
+    if (doc.layout?.cam) { set({ layout: { id: "split", cam: doc.layout.cam } }); return; }
+    setSplitBusy(true);
+    try {
+      const r = await api.splitLayout(clip.id);
+      set({ layout: r.layout });
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Couldn't find a face in this clip", "err");
+    } finally { setSplitBusy(false); }
+  };
   const onPreviewDown = (e: React.PointerEvent) => {
-    if (tool !== "reframe") return;
-    const move = (ev: PointerEvent) => { const r = boxRef.current!.getBoundingClientRect(); set({ center: Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) }); };
+    if (tool !== "reframe" || cam) return;
+    const move = (ev: PointerEvent) => { const r = boxRef.current!.getBoundingClientRect(); set({ center: Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)), layout: fillLayout(doc.layout) }); };
     move(e.nativeEvent); const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
     window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
   };
@@ -2120,19 +2139,27 @@ function ClipEditor({ pid, clip, words, duration, presets, onChange, onBack }: {
         </div>
 
         <div className="ed2-stage">
-          <div className={"phone" + (tool === "reframe" ? " reframing" : "")} ref={boxRef} onPointerDown={onPreviewDown}
+          <div className={"phone" + (tool === "reframe" && !cam ? " reframing" : "")} ref={boxRef} onPointerDown={onPreviewDown}
             style={tool === "reframe" ? undefined : { cursor: "pointer" }}
             onClick={() => { if (tool !== "reframe") togglePlay(); }}
             title={tool === "reframe" ? undefined : "Click or press Space to play / pause"}>
-            <video ref={videoRef} src={api.sourceUrl(pid)} onLoadedMetadata={onLoaded} style={{ objectPosition: `${shownPosition}% 50%`, transform: zoomScale !== 1 ? `scale(${zoomScale})` : undefined, transition: "transform 0.12s ease-out", filter: layers.filter }} playsInline />
+            <video ref={videoRef} src={api.sourceUrl(pid)} onLoadedMetadata={onLoaded} playsInline
+              style={cam
+                // The export drops the punch-in zoom with the split layout, so the preview does too.
+                // The strip has the source's own shape (to the row), so "fill" can't distort it;
+                // "cover" left a 1px gap of the black phone at the right edge from rounding.
+                // Only a source taller than the strip allows (share capped at half) is cropped.
+                ? { bottom: "auto", height: `${topShare * 100}%`, objectFit: topShare < 0.5 ? "fill" : "cover", objectPosition: "50% 50%", filter: layers.filter }
+                : { objectPosition: `${shownPosition}% 50%`, transform: zoomScale !== 1 ? `scale(${zoomScale})` : undefined, transition: "transform 0.12s ease-out", filter: layers.filter }} />
+            {cam && <SplitFace video={videoRef} cam={cam} top={topShare} filter={layers.filter} />}
             <audio ref={audioRef} src={hasScenes ? undefined : (voUrl ?? undefined)} preload="auto" />
             {/* The look's tint + vignette sit UNDER the text, exactly like the export
                 (ffmpeg grades the picture, then burns the subtitles on top). */}
             {layers.tint && <div className="look-layer" style={{ background: layers.tint.color, opacity: layers.tint.opacity, mixBlendMode: layers.tint.blend as any }} />}
             {layers.vignette > 0 && <div className="look-layer" style={{ background: `radial-gradient(ellipse at center, rgba(0,0,0,0) 45%, rgba(0,0,0,${layers.vignette}) 100%)` }} />}
-            <CaptionOverlay words={editedWords} time={editedTime} style={doc.style} containerHeight={boxH} />
+            <CaptionOverlay words={editedWords} time={editedTime} style={doc.style} containerHeight={boxH} midAt={cam ? topShare : undefined} />
             <TitleOverlay title={doc.bigTitle} time={editedTime} style={doc.style} containerHeight={boxH} />
-            {tool === "reframe" && <div className="reframe-guide" style={{ left: `${shownCenter * 100}%` }} />}
+            {tool === "reframe" && !cam && <div className="reframe-guide" style={{ left: `${shownCenter * 100}%` }} />}
           </div>
           {tool === "voice" && <Teleprompter words={activeScene ? wordsInRange(editedWords, srcToEdited(Math.max(activeScene.start, clipStart), segments), srcToEdited(Math.min(activeScene.end, doc.end), segments)) : editedWords} time={editedTime} maxWords={doc.style.max_words} />}
           <div className="play-row">
@@ -2156,7 +2183,8 @@ function ClipEditor({ pid, clip, words, duration, presets, onChange, onBack }: {
                   previewMode={previewMode} onPlayScene={playScene} onPlayReel={playReel} onStopPreview={stopPreview} onChanged={onChange} toast={toast} />
               </>
             : <VoicePanel cid={clip.id} voUrl={voUrl} text={doc.words.map((w) => w.word).join(" ")} onChanged={(u) => { setVoUrl(u); onChange(); }} toast={toast} onRecordStart={startRecordPlayback} onRecordStop={stopRecordPlayback} />)}
-          {tool === "reframe" && <ReframePanel center={doc.center} set={set} autoCenter={doAutoCenter} autoBusy={autoBusy} />}
+          {tool === "reframe" && <ReframePanel center={doc.center} layout={doc.layout} canSplit={clip.aspect === "9:16"} set={set}
+            onLayout={chooseLayout} splitBusy={splitBusy} autoCenter={doAutoCenter} autoBusy={autoBusy} />}
           {tool === "text" && <TranscriptEditor words={doc.words} cuts={doc.cuts} start={doc.start} end={doc.end}
             time={time} onSeek={seek} onCutsChange={(c) => set({ cuts: c })} />}
           {tool === "look" && <LookPanel look={doc.look} onChange={(l) => set({ look: l })}
@@ -2239,7 +2267,40 @@ function ClipEditor({ pid, clip, words, duration, presets, onChange, onBack }: {
 type EditDoc = { start: number; end: number; preset: string; style: CaptionStyle; words: Word[]; center: number; resolution: string; title: string; cuts: [number, number][]; splits: number[];
   /* Cinematic Look (colour grade) + the optional extra hook line. Both live in the clip's
      effects_json, and both are "off" by default so an untouched clip exports unchanged. */
-  look: LookSetting; bigTitle: TitleCard };
+  look: LookSetting; bigTitle: TitleCard;
+  /* Split layout (screen over face-cam), also in effects_json. Absent = never chosen: the
+     analysis or the first export may pick it for a screen recording with a face-cam. */
+  layout?: FrameLayout };
+
+/* Fill the frame (the crop), keeping a split's face region so switching back is instant. */
+const fillLayout = (l: FrameLayout | undefined): FrameLayout => ({ id: "fill", ...(l?.cam ? { cam: l.cam } : {}) });
+
+/* The bottom of the split preview: the face-cam region of the playing video, drawn every
+   frame onto a canvas, so it can never drift from the screen above it. */
+function SplitFace({ video, cam, top, filter }: { video: React.RefObject<HTMLVideoElement | null>; cam: [number, number, number, number]; top: number; filter?: string }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const [x, y, w, h] = cam;
+  useEffect(() => {
+    let raf = 0;
+    const draw = () => {
+      const c = ref.current, v = video.current;
+      if (c && v && v.videoWidth && v.readyState >= 2) {
+        const dpr = window.devicePixelRatio || 1;
+        const cw = Math.max(1, Math.round(c.clientWidth * dpr)), ch = Math.max(1, Math.round(c.clientHeight * dpr));
+        if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
+        const ctx = c.getContext("2d");
+        if (ctx) {
+          ctx.imageSmoothingQuality = "high";
+          ctx.drawImage(v, x * v.videoWidth, y * v.videoHeight, w * v.videoWidth, h * v.videoHeight, 0, 0, cw, ch);
+        }
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [video, x, y, w, h]);
+  return <canvas ref={ref} className="split-face" style={{ top: `${top * 100}%`, height: `${(1 - top) * 100}%`, filter }} />;
+}
 type Seg = [number, number];
 
 /* Keep a trim handle off the MIDDLE of a spoken word so trimming never chops a
@@ -3055,19 +3116,37 @@ function SceneVoicePanel({ cid, markers, sceneIdx, onSelectScene, sceneVos, setS
   );
 }
 
-function ReframePanel({ center, set, autoCenter, autoBusy }: { center: number; set: (p: Partial<EditDoc>) => void; autoCenter: () => void; autoBusy: boolean }) {
+function ReframePanel({ center, layout, canSplit, set, onLayout, splitBusy, autoCenter, autoBusy }: {
+  center: number; layout: FrameLayout | undefined; canSplit: boolean; set: (p: Partial<EditDoc>) => void;
+  onLayout: (id: "fill" | "split") => void; splitBusy: boolean; autoCenter: () => void; autoBusy: boolean;
+}) {
+  const split = canSplit && !!splitCam(layout);
+  // Placing the crop by hand is a choice of Fill: the export won't swap in the split later.
+  const place = (c: number) => set({ center: c, layout: fillLayout(layout) });
   return (
     <div className="panel-body">
       <h3 className="panel-title">Reframe</h3>
-      <div className="muted" style={{ fontSize: 12.5 }}>Choose what stays in the tall 9:16 frame. Drag on the preview, pick a side, or auto-center on the speaker.</div>
-      <div className="seg-toggle wide">
-        <button className={center < 0.34 ? "on" : ""} onClick={() => set({ center: 0.16 })}>Left</button>
-        <button className={center >= 0.34 && center <= 0.66 ? "on" : ""} onClick={() => set({ center: 0.5 })}>Center</button>
-        <button className={center > 0.66 ? "on" : ""} onClick={() => set({ center: 0.84 })}>Right</button>
-      </div>
-      <div className="slider"><label><span>Fine position</span><span>{Math.round(center * 100)}%</span></label>
-        <input type="range" min={0} max={1} step={0.01} value={center} onChange={(e) => set({ center: parseFloat(e.target.value) })} /></div>
-      <button className="primary" onClick={autoCenter} disabled={autoBusy}>{autoBusy ? "Finding the speaker…" : "✨ Auto-center on speaker"}</button>
+      {canSplit && (
+        <div className="seg-toggle wide">
+          <button className={split ? "" : "on"} onClick={() => onLayout("fill")}>Fill the frame</button>
+          <button className={split ? "on" : ""} onClick={() => onLayout("split")} disabled={splitBusy}>{splitBusy ? "Finding your face…" : "Screen + face"}</button>
+        </div>
+      )}
+      {split ? (
+        <div className="muted" style={{ fontSize: 12.5 }}>Your whole screen on top, your face below. Best for slides and screen recordings with a face-cam.</div>
+      ) : (
+        <>
+          <div className="muted" style={{ fontSize: 12.5 }}>Choose what stays in the tall 9:16 frame. Drag on the preview, pick a side, or auto-center on the speaker.</div>
+          <div className="seg-toggle wide">
+            <button className={center < 0.34 ? "on" : ""} onClick={() => place(0.16)}>Left</button>
+            <button className={center >= 0.34 && center <= 0.66 ? "on" : ""} onClick={() => place(0.5)}>Center</button>
+            <button className={center > 0.66 ? "on" : ""} onClick={() => place(0.84)}>Right</button>
+          </div>
+          <div className="slider"><label><span>Fine position</span><span>{Math.round(center * 100)}%</span></label>
+            <input type="range" min={0} max={1} step={0.01} value={center} onChange={(e) => place(parseFloat(e.target.value))} /></div>
+          <button className="primary" onClick={autoCenter} disabled={autoBusy}>{autoBusy ? "Finding the speaker…" : "✨ Auto-center on speaker"}</button>
+        </>
+      )}
     </div>
   );
 }

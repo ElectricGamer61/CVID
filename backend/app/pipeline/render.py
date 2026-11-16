@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 import settings
-from .reframe import crop_filter, crop_width, probe_fps, probe_size, track_x_expr
+from .reframe import crop_filter, crop_width, probe_fps, probe_size, split_cam, split_filter, track_x_expr
 
 
 def _escape_subtitles_path(p: Path) -> str:
@@ -20,7 +20,7 @@ def _escape_subtitles_path(p: Path) -> str:
 def video_chain(crop: str, look: str, subs: str, zoom: str = "", pad: str = "") -> str:
     """The clip's video-filter chain, in the ONE order every export path uses:
 
-        crop -> LOOK (colour grade) -> captions -> punch-in zoom -> voice pad
+        crop (or the split layout's graph) -> LOOK (colour grade) -> captions -> zoom -> voice pad
 
     ffmpeg applies filters in order, so putting the grade before `subtitles=` is what keeps
     the captions and the big title crisp and untinted on top of the graded picture. Empty
@@ -244,19 +244,36 @@ def _track_expr(track: dict | None, src_w: int, src_h: int, aspect: str,
     return track_x_expr(track, src_w, crop_width(src_w, src_h, aspect), times)
 
 
+def _picture(source: Path, aspect: str, center: float, out_w: int, out_h: int,
+             track: dict | None, segments: list[tuple[float, float]],
+             layout: dict | None, zoom: list[dict] | None) -> tuple[str, str]:
+    """(framing, zoom) filters: the split layout's graph when the clip has one, else the crop.
+
+    A split layout replaces the crop (and the per-shot track, which only moves a crop) and
+    drops the punch-in zoom, which would magnify the seam between screen and face. Without a
+    layout this is exactly the crop and zoom the clip always had."""
+    src_w, src_h = probe_size(source)
+    cam = split_cam(layout)
+    if cam:
+        return split_filter(src_w, src_h, cam, out_w, out_h), ""
+    crop = crop_filter(src_w, src_h, aspect, center, out_w, out_h,
+                       _track_expr(track, src_w, src_h, aspect, segments))
+    return crop, _zoom_filter(zoom, out_w, out_h, probe_fps(source) if zoom else "30/1")
+
+
 def render_clip_segments(source: Path, out_path: Path,
                          segments: list[tuple[float, float]], aspect: str,
                          ass_path: Path, center: float = 0.5,
                          out_w: int = settings.OUT_W, out_h: int = settings.OUT_H,
                          voiceover: Path | None = None,
                          zoom: list[dict] | None = None,
-                         look: str = "", track: dict | None = None) -> Path:
+                         look: str = "", track: dict | None = None,
+                         layout: dict | None = None) -> Path:
     """Render kept segments concatenated into one vertical short (middle parts cut
     out), then crop to aspect + burn captions. ASS must already be retimed to the
-    compressed timeline (see remap_words_for_cuts). `track` = per-shot crop positions."""
-    src_w, src_h = probe_size(source)
-    crop = crop_filter(src_w, src_h, aspect, center, out_w, out_h,
-                       _track_expr(track, src_w, src_h, aspect, segments))
+    compressed timeline (see remap_words_for_cuts). `track` = per-shot crop positions,
+    `layout` = the split layout (screen over face-cam), which replaces the crop."""
+    crop, zoom_f = _picture(source, aspect, center, out_w, out_h, track, segments, layout, zoom)
     subs = f"subtitles='{_escape_subtitles_path(ass_path)}'"
     fd = _fonts_dir()
     if fd:
@@ -272,8 +289,7 @@ def render_clip_segments(source: Path, out_path: Path,
     concat_in = "".join(f"[v{i}]" + (f"[a{i}]" if audio else "") for i in range(len(segments)))
     parts.append(f"{concat_in}concat=n={len(segments)}:v=1:a={1 if audio else 0}"
                  f"{'[vc][ac];' if audio else '[vc];'}")
-    chain = video_chain(crop, look, subs,
-                        _zoom_filter(zoom, out_w, out_h, probe_fps(source) if zoom else "30/1"),
+    chain = video_chain(crop, look, subs, zoom_f,
                         _voice_pad_filter(voiceover, sum(b - a for a, b in segments)))
     parts.append(f"[vc]{chain}[vout]")
     filter_complex = "".join(parts)
@@ -298,18 +314,14 @@ def render_clip(source: Path, out_path: Path, start: float, end: float,
                 aspect: str, ass_path: Path, center: float = 0.5,
                 out_w: int = settings.OUT_W, out_h: int = settings.OUT_H,
                 voiceover: Path | None = None, zoom: list[dict] | None = None,
-                look: str = "", track: dict | None = None) -> Path:
-    src_w, src_h = probe_size(source)
-    crop = crop_filter(src_w, src_h, aspect, center, out_w, out_h,
-                       _track_expr(track, src_w, src_h, aspect, [(start, end)]))
+                look: str = "", track: dict | None = None, layout: dict | None = None) -> Path:
+    crop, zoom_f = _picture(source, aspect, center, out_w, out_h, track, [(start, end)], layout, zoom)
     subs = f"subtitles='{_escape_subtitles_path(ass_path)}'"
     fd = _fonts_dir()
     if fd:
         subs += f":fontsdir='{fd}'"
     # Hold the last frame if the voiceover overruns the clip, so its tail isn't cut.
-    vf = video_chain(crop, look, subs,
-                     _zoom_filter(zoom, out_w, out_h, probe_fps(source) if zoom else "30/1"),
-                     _voice_pad_filter(voiceover, end - start))
+    vf = video_chain(crop, look, subs, zoom_f, _voice_pad_filter(voiceover, end - start))
 
     cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(source)]
     if voiceover:

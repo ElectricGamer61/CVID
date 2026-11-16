@@ -7,12 +7,14 @@ aggregated with a median to reject outliers (a stray detection won't yank the cr
 """
 from __future__ import annotations
 
+import math
 import statistics
 import threading
 import urllib.request
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 import settings
 
@@ -379,3 +381,217 @@ def probe_size(video_path: Path) -> tuple[int, int]:
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
     cap.release()
     return w, h
+
+
+# --------------------------------------------------------------------------- #
+# Split layout: the whole screen on top, the speaker's face-cam below
+# --------------------------------------------------------------------------- #
+# A screen recording with a small face-cam in a corner (a talk over slides, a tutorial) has
+# nothing a tall crop can keep: a 9:16 window through the middle cuts every slide in half and
+# loses the face in the corner. The split layout shows the WHOLE screen scaled to the frame's
+# width on top and the face-cam, cropped and enlarged, filling the rest below.
+#
+# Stored on the clip as effects_json["layout"] = {"id": "split", "cam": [x, y, w, h]}: `cam`
+# is the source region shown below, as fractions of the source frame, already at the bottom
+# picture's shape. The export and the editor preview both draw exactly that region.
+SPLIT_BASE_W, SPLIT_BASE_H = 1080, 1920   # the 9:16 baseline the layout is defined on
+SPLIT_PAIRS = 12            # frame pairs sampled across the clip
+SPLIT_GAP = 0.2             # seconds between the two frames of a pair
+LIVE_W = 320                # motion is measured on a copy this wide
+LIVE_DIFF = 4               # grey-level change that counts as movement
+LIVE_SHARE = 0.3            # a pixel is "live" when it moved in this share of the pairs
+PIP_MAX_FACE = 0.15         # a face-cam's face is narrower than this share of the frame...
+PIP_MAX_AREA = 0.25         # ...the moving box around it covers less than this share...
+PIP_EDGE = 0.08             # ...and it sits this close to a side AND to the top or bottom
+FACE_SPAN = 3.0             # the bottom picture is at most this many face heights tall
+HEAD_ROOM = 0.42            # the face's centre sits this far down the bottom picture
+
+
+def _half_up(v: float) -> int:
+    """Round half up (Python's round() is half-to-even; the preview's Math.round is not)."""
+    return int(math.floor(v + 0.5))
+
+
+def split_top_share(src_w: int, src_h: int) -> float:
+    """The share of the tall frame the screen takes: the whole source scaled to the frame's
+    width, in an even number of rows on the 1080x1920 baseline, and never more than half."""
+    top = 2 * _half_up(SPLIT_BASE_W * src_h / max(1, src_w) / 2)
+    return min(0.5, top / SPLIT_BASE_H)
+
+
+def split_rows(src_w: int, src_h: int, out_h: int) -> tuple[int, int]:
+    """(screen rows, face rows) for an output this tall; they add up to out_h."""
+    top = 2 * _half_up(split_top_share(src_w, src_h) * out_h / 2)
+    return top, out_h - top
+
+
+def split_cam_aspect(src_w: int, src_h: int) -> float:
+    """Width / height of the bottom picture (and so of the `cam` region, in pixels)."""
+    return SPLIT_BASE_W / (SPLIT_BASE_H * (1 - split_top_share(src_w, src_h)))
+
+
+def split_cam(layout: dict | None) -> list[float] | None:
+    """The layout's cam region when it is a usable split layout, else None (= normal crop)."""
+    if not isinstance(layout, dict) or layout.get("id") != "split":
+        return None
+    cam = layout.get("cam")
+    try:
+        x, y, w, h = (float(v) for v in cam)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= x < 1 and 0 <= y < 1 and 0 < w <= 1 and 0 < h <= 1):
+        return None
+    return [x, y, min(w, 1 - x), min(h, 1 - y)]
+
+
+def _even(v: float) -> int:
+    return max(2, 2 * int(v / 2))
+
+
+def split_filter(src_w: int, src_h: int, cam: list[float], out_w: int, out_h: int) -> str:
+    """The ffmpeg graph for the split layout, in place of crop_filter's chain.
+
+    It splits the picture, scales the whole screen to the top rows, crops the face-cam region
+    and enlarges it into the bottom rows, and stacks the two. One input and one output, so it
+    works both as a `-vf` and inside a filter_complex, followed by the usual linear chain
+    (look, captions, voice pad)."""
+    top_h, bot_h = split_rows(src_w, src_h, out_h)
+    band = min(src_h, _even(src_w * top_h / out_w))   # a source taller than the strip: its middle
+    top = f"scale={out_w}:{top_h}:flags=lanczos"
+    if band < src_h:
+        top = f"crop={src_w}:{band}:0:{(src_h - band) // 2}," + top
+    w = min(src_w, _even(cam[2] * src_w))
+    h = min(src_h, _even(cam[3] * src_h))
+    x = max(0, min(src_w - w, int(round(cam[0] * src_w))))
+    y = max(0, min(src_h - h, int(round(cam[1] * src_h))))
+    return (f"split=2[lt][lb];[lt]{top}[lt2];"
+            f"[lb]crop={w}:{h}:{x}:{y},scale={out_w}:{bot_h}:flags=lanczos[lb2];"
+            f"[lt2][lb2]vstack")
+
+
+def _split_pairs(video_path: Path, start: float, end: float) -> list:
+    """(frame, the frame SPLIT_GAP s later) pairs spread across the clip."""
+    cap = cv2.VideoCapture(str(video_path))
+    pairs: list = []
+    if not cap.isOpened():
+        return pairs
+    try:
+        gap = max(1, int(round((cap.get(cv2.CAP_PROP_FPS) or 25.0) * SPLIT_GAP)))
+        span = max(0.1, end - start)
+        for i in range(SPLIT_PAIRS):
+            cap.set(cv2.CAP_PROP_POS_MSEC, (start + span * (i + 0.5) / SPLIT_PAIRS) * 1000)
+            ok, a = cap.read()
+            for _ in range(gap - 1):
+                cap.grab()
+            ok2, b = cap.read()
+            if ok and ok2:
+                pairs.append((a, b))
+    finally:
+        cap.release()
+    return pairs
+
+
+def _face_boxes(frames: list) -> list[tuple[float, float, float, float]]:
+    """The largest face in each frame as (x, y, w, h) fractions of the frame (YuNet, then Haar)."""
+    boxes = []
+    det = _yunet_detector()
+    if det is not None:
+        for frame in frames:
+            h, w = frame.shape[:2]
+            det.setInputSize((w, h))
+            _, faces = det.detect(frame)
+            if faces is not None and len(faces):
+                b = max(faces, key=lambda f: f[2] * f[3])
+                boxes.append((b[0] / w, b[1] / h, b[2] / w, b[3] / h))
+    if not boxes and (cascade := _haar_cascade()) is not None:
+        for frame in frames:
+            h, w = frame.shape[:2]
+            found = cascade.detectMultiScale(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), 1.2, 5, minSize=(30, 30))
+            if len(found):
+                x, y, fw, fh = max(found, key=lambda f: f[2] * f[3])
+                boxes.append((x / w, y / h, fw / w, fh / h))
+    return boxes
+
+
+def _live_box(pairs: list, at: tuple[float, float]) -> tuple[float, float, float, float] | None:
+    """The box around the moving part of the picture that holds the point `at` (fractions).
+
+    On a screen recording the screen stands still between slides while a camera never does
+    (the person, and its sensor noise), so the pixels that change in most pairs outline the
+    face-cam. A slide change moves everything once, which the share threshold ignores."""
+    def grey(f):
+        h, w = f.shape[:2]
+        small = cv2.resize(f, (LIVE_W, max(2, int(round(LIVE_W * h / w)))), interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+    diffs = np.stack([cv2.absdiff(grey(a), grey(b)) for a, b in pairs])
+    live = ((diffs > LIVE_DIFF).mean(axis=0) >= LIVE_SHARE).astype(np.uint8)
+    live = cv2.morphologyEx(live, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(live, connectivity=8)
+    h, w = live.shape
+    px, py = min(w - 1, max(0, int(at[0] * w))), min(h - 1, max(0, int(at[1] * h)))
+    lab = int(labels[py, px])
+    if lab == 0:                      # the face held still: the moving region whose box holds it
+        inside = [k for k in range(1, n) if stats[k][0] <= px < stats[k][0] + stats[k][2]
+                  and stats[k][1] <= py < stats[k][1] + stats[k][3]]
+        if not inside:
+            return None
+        lab = max(inside, key=lambda k: stats[k][4])
+    x, y, bw, bh = (int(v) for v in stats[lab][:4])
+    if bw > 4 and bh > 4:             # one cell in from each side: a face-cam's frame is no part of it
+        x, y, bw, bh = x + 1, y + 1, bw - 2, bh - 2
+    return x / w, y / h, bw / w, bh / h
+
+
+def _is_face_cam(face: tuple, box: tuple | None) -> bool:
+    """A small face inside a small moving box in a corner: a face-cam over a screen."""
+    if box is None:
+        return False
+    bx, by, bw, bh = box
+    cx, cy = face[0] + face[2] / 2, face[1] + face[3] / 2
+    return (face[2] < PIP_MAX_FACE and bw * bh < PIP_MAX_AREA
+            and bx <= cx <= bx + bw and by <= cy <= by + bh
+            and min(bx, 1 - bx - bw) < PIP_EDGE and min(by, 1 - by - bh) < PIP_EDGE)
+
+
+def _cam_region(face: tuple, box: tuple | None, src_w: int, src_h: int) -> list[float]:
+    """The bottom picture's source region: head and shoulders around the face, at the bottom
+    picture's shape, kept inside the face-cam's box when there is one (never the slide)."""
+    aspect = split_cam_aspect(src_w, src_h)
+    cx, cy = (face[0] + face[2] / 2) * src_w, (face[1] + face[3] / 2) * src_h
+    rx, ry, rw, rh = (0.0, 0.0, float(src_w), float(src_h)) if box is None else \
+        (box[0] * src_w, box[1] * src_h, box[2] * src_w, box[3] * src_h)
+    h = min(FACE_SPAN * face[3] * src_h, rh, rw / aspect)
+    h = max(h, face[3] * src_h)                     # never tighter than the face itself
+    w = min(h * aspect, float(src_w))
+    h = min(h, float(src_h))
+    x = max(rx, min(rx + rw - w, cx - w / 2))
+    y = max(ry, min(ry + rh - h, cy - HEAD_ROOM * h))
+    x, y = max(0.0, min(src_w - w, x)), max(0.0, min(src_h - h, y))
+    return [round(x / src_w, 4), round(y / src_h, 4), round(w / src_w, 4), round(h / src_h, 4)]
+
+
+def detect_split(video_path: Path, start: float, end: float, force: bool = False) -> dict | None:
+    """A split layout for this clip, or None.
+
+    Without `force` it answers only for a screen recording with a face-cam (a small face in a
+    small moving box in a corner), so it can pick the layout on its own. With `force` (the
+    editor's Split button) any visible face goes below. Never raises: framing must not fail
+    an export, so anything going wrong answers None (the normal crop)."""
+    try:
+        pairs = _split_pairs(video_path, start, end)
+        if not pairs:
+            return None
+        src_h, src_w = pairs[0][0].shape[:2]
+        boxes = _face_boxes([a for a, _ in pairs])
+        if not boxes:
+            return None
+        face = tuple(float(statistics.median(b[i] for b in boxes)) for i in range(4))
+        box = _live_box(pairs, (face[0] + face[2] / 2, face[1] + face[3] / 2))
+        cam = _is_face_cam(face, box)
+        if not cam and not force:
+            return None
+        return {"id": "split", "cam": _cam_region(face, box if cam else None, src_w, src_h)}
+    except Exception as e:  # noqa: BLE001
+        print(f"[reframe] split layout detection failed ({e})")
+        return None

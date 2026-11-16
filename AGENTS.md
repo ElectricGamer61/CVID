@@ -24,8 +24,8 @@ spec. Read `CONTEXT.md` before changing anything.
   `test_render_sync.py` (zoom keeps picture and sound in sync; real ffmpeg), `test_reframe_track.py`
   (shot-aware crop; real ffmpeg), `test_ingest_auth.py` (YouTube fallback ladder), `test_launcher_env.py` / `test_launcher_update.py`
   (the PowerShell launchers, live), `test_longform_fallback.py` (brain fallback), `test_look.py`,
-  `test_reframe.py`, `test_transcribe.py`, `test_youtube_job_recovery.py` (real analyze worker on a
-  throwaway DB) and `test_ytdlp_health.py`. Each prints `ALL PASSED` or the failures. The four
+  `test_reframe.py`, `test_split_layout.py` (screen over face-cam; real ffmpeg), `test_transcribe.py`,
+  `test_youtube_job_recovery.py` (real analyze worker on a throwaway DB) and `test_ytdlp_health.py`. Each prints `ALL PASSED` or the failures. The four
   excluded ones and `verify_*.py` need a **running server** and real media.
 
 ## Running it on WSL/Linux (the docs assume Windows)
